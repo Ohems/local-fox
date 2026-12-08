@@ -1,0 +1,124 @@
+# Builds Local Fox for Windows, macOS and Linux when a release tag (vx.y.z) is pushed, and attaches the builds to
+# the GitHub release of the tag. The test suite runs first as a gate: no build starts when a test fails. The same
+# workflow can be run by hand (workflow_dispatch) to try it without a tag; then the builds are only uploaded as
+# workflow artifacts, not attached to a release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write  # to create the release of the tag and attach the builds to it
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.14"
+
+jobs:
+  test:
+    # The gate before any build. The tests point LOCAL_FOX_CONFIG at a scratch file themselves
+    # (tests/conftest.py), so they need no extra configuration.
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository with the tools submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # The UI tests run offscreen (QT_QPA_PLATFORM=offscreen in the test modules), but PySide6 still needs the
+      # system libraries of a minimal GL/X stack on a headless runner
+      - name: Install the system libraries of Qt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0
+
+      - name: Install the dependencies and the bundled tools
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m pip install ./ollmcp-generic-tools
+
+      - name: Run the tests
+        run: .venv/bin/python -m pytest
+
+  build:
+    # One build per platform, on its own runner: PyInstaller's output is platform-specific and cannot be
+    # cross-built. build.ps1 / build.sh create .venv and install the tools of the submodule themselves.
+    name: Build (${{ matrix.name }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+          - name: Linux
+            os: ubuntu-latest
+    steps:
+      - name: Check out the repository with the tools submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install the system libraries of Qt (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: pwsh -File ./build.ps1
+
+      - name: Build (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: ./build.sh
+
+      # The whole dist folder, not only the executable: it holds the bundled libraries. tar with -a writes a zip
+      # on Windows (bsdtar), so all three assets keep their top-level folder when extracted.
+      - name: Package the build (Windows)
+        if: runner.os == 'Windows'
+        run: tar -a -cf "dist/LocalFox-${{ github.ref_name }}-windows-x64.zip" -C dist LocalFox
+
+      - name: Package the build (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/LocalFox.app "dist/LocalFox-${{ github.ref_name }}-macos-arm64.zip"
+
+      - name: Package the build (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf "dist/LocalFox-${{ github.ref_name }}-linux-x64.tar.gz" -C dist LocalFox
+
+      - name: Upload the build as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalFox-${{ matrix.name }}-${{ github.ref_name }}
+          path: dist/LocalFox-*
+
+      - name: Attach the build to the release of the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/LocalFox-*
